@@ -44,21 +44,13 @@ func hasInputCookies(input *contextargs.Context) bool {
 	if jar == nil {
 		return false
 	}
-	if tracker, ok := jar.(*trackingCookieJar); ok && tracker.dirty.Load() {
+	tracker, ok := jar.(*trackingCookieJar)
+	if !ok {
+		// An unwrapped jar cannot be inspected across arbitrary redirect or
+		// subdomain hosts; fail closed rather than skipping a cookie-dependent step.
 		return true
 	}
-	if input.MetaInput == nil || input.MetaInput.Input == "" {
-		return false
-	}
-	u, err := url.Parse(input.MetaInput.Input)
-	if err != nil || u.Scheme == "" || u.Host == "" {
-		return false
-	}
-	if len(jar.Cookies(u)) > 0 {
-		return true
-	}
-	rootURL := &url.URL{Scheme: u.Scheme, Host: u.Host, Path: "/"}
-	return len(jar.Cookies(rootURL)) > 0
+	return tracker.dirty.Load()
 }
 
 // executeWorkflow runs a workflow on an input and returns true or false
@@ -100,13 +92,15 @@ func (e *Engine) executeWorkflow(ctx *scan.ScanContext, w *workflows.Workflow) b
 	// tracked here instead.
 	var pending sync.WaitGroup
 
+	initialHasWorkflowVars := baseInput != nil && baseInput.HasArgs()
+
 	for _, template := range w.Workflows {
 		if template == nil {
 			continue
 		}
 		newCtx := scan.NewScanContext(ctx.Context(), baseInput.Clone())
 		// Root steps do not own a waitgroup slot.
-		err := e.runWorkflowStep(template, newCtx, results, swg, &pending, nil)
+		err := e.runWorkflowStep(template, newCtx, results, swg, &pending, nil, initialHasWorkflowVars)
 		if err != nil {
 			gologger.Warning().Msgf(workflowStepExecutionError, template.Template, err)
 		}
@@ -141,12 +135,13 @@ func slotRelease(swg *syncutil.AdaptiveWaitGroup) func() {
 //nolint:cyclop,funlen,gocognit // a step's executers, matchers and child steps share its match result and slot
 func (e *Engine) runWorkflowStep(
 	template *workflows.WorkflowTemplate, ctx *scan.ScanContext, results *atomic.Bool,
-	swg *syncutil.AdaptiveWaitGroup, pending *sync.WaitGroup, releaseSlot func(),
+	swg *syncutil.AdaptiveWaitGroup, pending *sync.WaitGroup, releaseSlot func(), hasWorkflowVars bool,
 ) error {
 	if template == nil {
 		return nil
 	}
 	var firstMatched bool
+	var stepProducedExtracts bool
 	var err error
 	var mainErr error
 	matcherMode := template.ConfiguredMatchers || len(template.Matchers) > 0
@@ -164,24 +159,16 @@ func (e *Engine) runWorkflowStep(
 			// Namespace workflow keys separately from standalone template runs
 			// so a standalone execution cannot settle a workflow step's origin.
 			isLeaf := len(template.Subtemplates) == 0
-			hasWorkflowArgs := ctx.Input != nil && ctx.Input.HasArgs()
 			hasWorkflowCookies := hasInputCookies(ctx.Input)
-			finishOrigin, runOrigin := e.claimOriginScopedKey("workflow\x00"+executer.TemplateID, executer.OriginScoped && isLeaf && !hasWorkflowArgs && !hasWorkflowCookies, ctx.Input.MetaInput)
+			finishOrigin, runOrigin := e.claimOriginScopedKey("workflow\x00"+executer.TemplateID, executer.OriginScoped && isLeaf && !hasWorkflowVars && !hasWorkflowCookies, ctx.Input.MetaInput)
 			if !runOrigin {
 				continue
 			}
 
 			err = func() (execErr error) {
-				var scanErrBefore string
-				if prevErr := ctx.GenerateErrorMessage(); prevErr != nil {
-					scanErrBefore = prevErr.Error()
-				}
+				errCountBefore := ctx.ErrorCount()
 				defer func() {
-					var scanErrAfter string
-					if curErr := ctx.GenerateErrorMessage(); curErr != nil {
-						scanErrAfter = curErr.Error()
-					}
-					finishOrigin(execErr == nil && scanErrAfter == scanErrBefore && !hasInputCookies(ctx.Input))
+					finishOrigin(execErr == nil && ctx.ErrorCount() == errCountBefore && !hasInputCookies(ctx.Input))
 				}()
 
 				e.syncWorkflowInputToTemplateCtx(executer, ctx.Input)
@@ -198,7 +185,9 @@ func (e *Engine) runWorkflowStep(
 						}
 
 						if result.OperatorsResult != nil && result.OperatorsResult.Extracts != nil {
-							setWorkflowExtracts(ctx.Input, result.OperatorsResult.Extracts)
+							if setWorkflowExtracts(ctx.Input, result.OperatorsResult.Extracts) {
+								stepProducedExtracts = true
+							}
 						}
 					}
 					_, execErr = executer.Executer.ExecuteWithResults(ctx)
@@ -241,7 +230,9 @@ func (e *Engine) runWorkflowStep(
 				}
 
 				if event.OperatorsResult.Extracts != nil {
-					setWorkflowExtracts(ctx.Input, event.OperatorsResult.Extracts)
+					if setWorkflowExtracts(ctx.Input, event.OperatorsResult.Extracts) {
+						stepProducedExtracts = true
+					}
 				}
 
 				for _, matcher := range template.Matchers {
@@ -253,6 +244,7 @@ func (e *Engine) runWorkflowStep(
 					if releaseSlot != nil {
 						releaseSlot()
 					}
+					childHasWorkflowVars := hasWorkflowVars || stepProducedExtracts
 					for _, subtemplate := range matcher.Subtemplates {
 						if subtemplate == nil {
 							continue
@@ -262,7 +254,7 @@ func (e *Engine) runWorkflowStep(
 						}
 						pending.Add(1)
 
-						go func(subtemplate *workflows.WorkflowTemplate) {
+						go func(subtemplate *workflows.WorkflowTemplate, childHasVars bool) {
 							defer pending.Done()
 							release := slotRelease(swg)
 							defer release()
@@ -271,11 +263,11 @@ func (e *Engine) runWorkflowStep(
 							// clone the Input so that other parallel executions won't overwrite the shared variables when subsequent templates are running
 							subCtx := scan.NewScanContext(ctx.Context(), ctx.Input.Clone())
 
-							stepErr := e.runWorkflowStep(subtemplate, subCtx, results, swg, pending, release)
+							stepErr := e.runWorkflowStep(subtemplate, subCtx, results, swg, pending, release, childHasVars)
 							if stepErr != nil {
 								gologger.Warning().Msgf(workflowStepExecutionError, subtemplate.Template, stepErr)
 							}
-						}(subtemplate)
+						}(subtemplate, childHasWorkflowVars)
 					}
 				}
 			}
@@ -297,6 +289,7 @@ func (e *Engine) runWorkflowStep(
 		if releaseSlot != nil {
 			releaseSlot()
 		}
+		childHasWorkflowVars := hasWorkflowVars || stepProducedExtracts
 		for _, subtemplate := range template.Subtemplates {
 			if subtemplate == nil {
 				continue
@@ -306,7 +299,7 @@ func (e *Engine) runWorkflowStep(
 			}
 			pending.Add(1)
 
-			go func(template *workflows.WorkflowTemplate) {
+			go func(template *workflows.WorkflowTemplate, childHasVars bool) {
 				defer pending.Done()
 				release := slotRelease(swg)
 				defer release()
@@ -314,11 +307,11 @@ func (e *Engine) runWorkflowStep(
 				// create a new context with the same input but with unset callbacks
 				subCtx := scan.NewScanContext(ctx.Context(), ctx.Input.Clone())
 
-				stepErr := e.runWorkflowStep(template, subCtx, results, swg, pending, release)
+				stepErr := e.runWorkflowStep(template, subCtx, results, swg, pending, release, childHasVars)
 				if stepErr != nil {
 					gologger.Warning().Msgf(workflowStepExecutionError, template.Template, stepErr)
 				}
-			}(subtemplate)
+			}(subtemplate, childHasWorkflowVars)
 		}
 	}
 	return mainErr
@@ -347,21 +340,25 @@ func (e *Engine) syncWorkflowInputToTemplateCtx(executer *workflows.ProtocolExec
 //
 // Extracts without values are skipped: a scalar cannot be rendered from them
 // and there is nothing to index.
-func setWorkflowExtracts(input *contextargs.Context, extracts map[string][]string) {
+func setWorkflowExtracts(input *contextargs.Context, extracts map[string][]string) bool {
 	if input == nil {
-		return
+		return false
 	}
+	wrote := false
 	for k, v := range extracts {
 		switch len(v) {
 		case 0:
 			continue
 		case 1:
 			input.Set(k, v[0])
+			wrote = true
 		default:
 			for vIdx, vVal := range v {
 				input.Set(fmt.Sprintf("%s%d", k, vIdx), vVal)
 			}
 			input.Set(k, v)
+			wrote = true
 		}
 	}
+	return wrote
 }

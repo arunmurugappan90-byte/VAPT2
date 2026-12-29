@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/http/cookiejar"
 	"net/url"
 	"sync/atomic"
 	"testing"
@@ -456,4 +457,183 @@ func TestWorkflowOriginScopedLeafWithLoggedScanErrorDoesNotSettleOrigin(t *testi
 	}
 
 	require.Equal(t, int32(2), leaf.calls.Load(), "origin-scoped leaf that logs a scan error must not settle the origin")
+}
+
+func TestWorkflowOriginScopedLeafErrorPastMaxErrorDepthDoesNotSettleOrigin(t *testing.T) {
+	progressBar, _ := progress.NewStatsTicker(0, false, false, false, 0)
+	// First executer logs 6 distinct errors into the shared ScanContext, saturating
+	// errkit.MaxErrorDepth (3) so GenerateErrorMessage() stops changing on further errors.
+	// Second executer (same step, same ScanContext) logs one more error and returns nil.
+	priorErrs := &countingWorkflowExecuter{
+		result: false,
+		onExec: func(ctx *scan.ScanContext) {
+			for i := 0; i < 6; i++ {
+				ctx.LogError(errors.New("prior failure " + string(rune('a'+i))))
+			}
+		},
+	}
+	leaf := &countingWorkflowExecuter{
+		result: false,
+		onExec: func(ctx *scan.ScanContext) {
+			ctx.LogError(errors.New("leaf failure past max error depth"))
+		},
+	}
+
+	workflow := &workflows.Workflow{
+		Options: &protocols.ExecutorOptions{Options: &types.Options{TemplateThreads: 4}},
+		Workflows: []*workflows.WorkflowTemplate{
+			{
+				Template: "leaf.yaml",
+				Executers: []*workflows.ProtocolExecuterPair{
+					{
+						TemplateID:   "prior",
+						OriginScoped: false,
+						Executer:     priorErrs,
+						Options:      &protocols.ExecutorOptions{Progress: progressBar},
+					},
+					{
+						TemplateID:   "leaf",
+						OriginScoped: true,
+						Executer:     leaf,
+						Options:      &protocols.ExecutorOptions{Progress: progressBar},
+					},
+				},
+			},
+		},
+	}
+
+	engine := &Engine{}
+	for _, target := range []string{"https://example.com/p1", "https://example.com/p2"} {
+		ctx := scan.NewScanContext(context.Background(), contextargs.NewWithInput(context.Background(), target))
+		engine.executeWorkflow(ctx, workflow)
+	}
+
+	require.Equal(t, int32(2), leaf.calls.Load(), "leaf logging an error past errkit.MaxErrorDepth must not settle the origin")
+}
+
+func TestWorkflowOriginScopedLeafIgnoresProtocolWrittenArgs(t *testing.T) {
+	progressBar, _ := progress.NewStatsTicker(0, false, false, false, 0)
+	parent := &countingWorkflowExecuter{
+		result: true,
+		onExec: func(ctx *scan.ScanContext) {
+			// Simulate a protocol writing resolved metadata into ctx.Input.args without workflow extracts.
+			ctx.Input.Set("BaseURL", ctx.Input.MetaInput.Input)
+		},
+		outputs: []*output.InternalWrappedEvent{
+			{
+				OperatorsResult: &operators.Result{Matched: true},
+				Results:         []*output.ResultEvent{{}},
+			},
+		},
+	}
+	child := &countingWorkflowExecuter{result: true}
+
+	workflow := &workflows.Workflow{
+		Options: &protocols.ExecutorOptions{Options: &types.Options{TemplateThreads: 4}},
+		Workflows: []*workflows.WorkflowTemplate{
+			{
+				Template: "parent.yaml",
+				Executers: []*workflows.ProtocolExecuterPair{{
+					TemplateID:   "parent",
+					OriginScoped: false,
+					Executer:     parent,
+					Options:      &protocols.ExecutorOptions{Progress: progressBar},
+				}},
+				Subtemplates: []*workflows.WorkflowTemplate{
+					{
+						Template: "leaf.yaml",
+						Executers: []*workflows.ProtocolExecuterPair{{
+							TemplateID:   "leaf",
+							OriginScoped: true,
+							Executer:     child,
+							Options:      &protocols.ExecutorOptions{Progress: progressBar},
+						}},
+					},
+				},
+			},
+		},
+	}
+
+	engine := &Engine{}
+	for _, target := range []string{"https://example.com/p1", "https://example.com/p2", "https://example.com/p3"} {
+		ctx := scan.NewScanContext(context.Background(), contextargs.NewWithInput(context.Background(), target))
+		engine.executeWorkflow(ctx, workflow)
+	}
+
+	require.Equal(t, int32(3), parent.calls.Load())
+	require.Equal(t, int32(1), child.calls.Load(), "protocol-written args without workflow extracts must not disable origin dedup")
+}
+
+func TestWorkflowOriginScopedLeafWithParentExtractsRunsEveryTarget(t *testing.T) {
+	progressBar, _ := progress.NewStatsTicker(0, false, false, false, 0)
+	parent := &countingWorkflowExecuter{
+		result: true,
+		outputs: []*output.InternalWrappedEvent{
+			{
+				OperatorsResult: &operators.Result{
+					Matched:  true,
+					Extracts: map[string][]string{"csrf": {"tok-123"}},
+				},
+				Results: []*output.ResultEvent{{}},
+			},
+		},
+	}
+	child := &countingWorkflowExecuter{result: true}
+
+	workflow := &workflows.Workflow{
+		Options: &protocols.ExecutorOptions{Options: &types.Options{TemplateThreads: 4}},
+		Workflows: []*workflows.WorkflowTemplate{
+			{
+				Template: "parent.yaml",
+				Executers: []*workflows.ProtocolExecuterPair{{
+					TemplateID:   "parent",
+					OriginScoped: false,
+					Executer:     parent,
+					Options:      &protocols.ExecutorOptions{Progress: progressBar},
+				}},
+				Subtemplates: []*workflows.WorkflowTemplate{
+					{
+						Template: "leaf.yaml",
+						Executers: []*workflows.ProtocolExecuterPair{{
+							TemplateID:   "leaf",
+							OriginScoped: true,
+							Executer:     child,
+							Options:      &protocols.ExecutorOptions{Progress: progressBar},
+						}},
+					},
+				},
+			},
+		},
+	}
+
+	engine := &Engine{}
+	for _, target := range []string{"https://example.com/p1", "https://example.com/p2"} {
+		ctx := scan.NewScanContext(context.Background(), contextargs.NewWithInput(context.Background(), target))
+		engine.executeWorkflow(ctx, workflow)
+	}
+
+	require.Equal(t, int32(2), child.calls.Load(), "leaf receiving parent extracts must run for every target")
+}
+
+func TestHasInputCookiesTrackedAndUntrackedJar(t *testing.T) {
+	baseJar, err := cookiejar.New(nil)
+	require.NoError(t, err)
+	tracker := &trackingCookieJar{base: baseJar}
+
+	in := contextargs.NewWithInput(context.Background(), "https://example.com/p1")
+	in.SetActiveCookieJar(tracker)
+	require.False(t, hasInputCookies(in), "clean tracking jar should report no cookies")
+
+	// Cookie written for a different host / redirect target must mark the tracker dirty.
+	otherHost, err := url.Parse("https://auth.sub.example.com/callback")
+	require.NoError(t, err)
+	tracker.SetCookies(otherHost, []*http.Cookie{{Name: "sid", Value: "abc"}})
+	require.True(t, hasInputCookies(in), "tracking jar must detect cookies written for other hosts")
+
+	// Unwrapped jar fails closed because arbitrary host/redirect cookies cannot be enumerated.
+	rawJar, err := cookiejar.New(nil)
+	require.NoError(t, err)
+	inRaw := contextargs.NewWithInput(context.Background(), "https://example.com/p1")
+	inRaw.SetActiveCookieJar(rawJar)
+	require.True(t, hasInputCookies(inRaw), "unwrapped jar should fail closed")
 }
